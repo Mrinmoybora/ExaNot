@@ -1,0 +1,235 @@
+{
+  "notes": [
+    {
+      "id": 1,
+      "exam": "APSC",
+      "state": "Assam",
+      "year": 2026,
+      "title": "APSC General Studies – Complete Notes",
+      "subject": "General Studies",
+      "desc": "History, polity, geography, economy and Assam-specific revision.",
+      "pages": 128,
+      "price": 199,
+      "old": 299,
+      "color": "#d9eee5",
+      "ink": "#1d6250",
+      "topics": [
+        "Indian polity and constitution",
+        "Assam history and geography",
+        "Economy and environment",
+        "Practice MCQs"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 2,
+      "exam": "ADRE",
+      "state": "Assam",
+      "year": 2026,
+      "title": "ADRE Grade III – Mathematics & Reasoning",
+      "subject": "Mathematics",
+      "desc": "Arithmetic shortcuts, logical reasoning and solved practice sets.",
+      "pages": 96,
+      "price": 149,
+      "old": 249,
+      "color": "#f6e8c7",
+      "ink": "#755015",
+      "topics": [
+        "Number systems and percentages",
+        "Ratio, profit and loss",
+        "Logical reasoning",
+        "Solved practice questions"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 3,
+      "exam": "SSC CGL",
+      "state": "All India",
+      "year": 2026,
+      "title": "SSC CGL – Quantitative Aptitude",
+      "subject": "Quantitative Aptitude",
+      "desc": "Topic-wise formulas, solved examples and practice questions.",
+      "pages": 112,
+      "price": 179,
+      "old": 249,
+      "color": "#e2e9f8",
+      "ink": "#344d86",
+      "topics": [
+        "Algebra and geometry",
+        "Time and work",
+        "Data interpretation",
+        "Mock questions"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 4,
+      "exam": "UPSC CSE",
+      "state": "All India",
+      "year": 2025,
+      "title": "UPSC Prelims – Indian Polity",
+      "subject": "Indian Polity",
+      "desc": "Concise constitutional topics and exam-focused revision points.",
+      "pages": 84,
+      "price": 129,
+      "old": 199,
+      "color": "#ebdff0",
+      "ink": "#714279",
+      "topics": [
+        "Fundamental rights",
+        "Parliament and executive",
+        "Federal structure",
+        "Revision questions"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 5,
+      "exam": "TET",
+      "state": "Assam",
+      "year": 2025,
+      "title": "Assam TET – Child Development & Pedagogy",
+      "subject": "Pedagogy",
+      "desc": "Learning theories, teaching strategies and classroom assessment.",
+      "pages": 78,
+      "price": 119,
+      "old": 179,
+      "color": "#dceeed",
+      "ink": "#26636c",
+      "topics": [
+        "Child development",
+        "Learning and motivation",
+        "Inclusive classrooms",
+        "Assessment"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 6,
+      "exam": "RRB NTPC",
+      "state": "All India",
+      "year": 2026,
+      "title": "RRB NTPC – General Awareness",
+      "subject": "General Awareness",
+      "desc": "Science, history, geography and topic-wise practice material.",
+      "pages": 104,
+      "price": 159,
+      "old": 229,
+      "color": "#f4dfd9",
+      "ink": "#874a3c",
+      "topics": [
+        "General science",
+        "Indian history",
+        "Geography",
+        "Practice MCQs"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 7,
+      "exam": "Banking",
+      "state": "All India",
+      "year": 2026,
+      "title": "Banking Exams – Reasoning & Aptitude",
+      "subject": "Reasoning",
+      "desc": "Puzzles, numerical ability and banking exam practice sets.",
+      "pages": 120,
+      "price": 189,
+      "old": 269,
+      "color": "#d9eee5",
+      "ink": "#1d6250",
+      "topics": [
+        "Seating arrangements",
+        "Data interpretation",
+        "Numerical ability",
+        "Practice sets"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 8,
+      "exam": "State PSC",
+      "state": "West Bengal",
+      "year": 2025,
+      "title": "WBCS – General Studies Revision",
+      "subject": "General Studies",
+      "desc": "State and national topics with concise practice exercises.",
+      "pages": 90,
+      "price": 149,
+      "old": 219,
+      "color": "#f6e8c7",
+      "ink": "#755015",
+      "topics": [
+        "West Bengal history",
+        "Indian polity",
+        "Geography",
+        "Practice exercises"
+      ],
+      "status": "published",
+      "filename": ""
+    },
+    {
+      "id": 9,
+      "exam": "APSC",
+      "state": "Assam",
+      "year": 2025,
+      "title": "APSC – Assam History & Culture",
+      "subject": "History & Culture",
+      "desc": "A focused revision guide to Assam history and cultural heritage.",
+      "pages": 72,
+      "price": 99,
+      "old": 149,
+      "color": "#e2e9f8",
+      "ink": "#344d86",
+      "topics": [
+        "Ahom kingdom",
+        "Social reform movements",
+        "Cultural traditions",
+        "Revision questions"
+      ],
+      "status": "published",
+      "filename": ""
+    }
+  ],
+  "categories": {
+    "exams": [
+      "APSC",
+      "ADRE",
+      "SSC CGL",
+      "UPSC CSE",
+      "TET",
+      "RRB NTPC",
+      "Banking",
+      "State PSC",
+      "SLET"
+    ],
+    "states": [
+      "Assam",
+      "All India",
+      "West Bengal",
+      "North East"
+    ],
+    "years": [
+      2025,
+      2026,
+      2027
+    ]
+  },
+  "settings": {
+    "brand": "ExaNot",
+    "support": "",
+    "upiId": "",
+    "upi": true,
+    "debit": false
+  },
+  "orders": [],
+  "next_id": 10
+}
