@@ -1,27 +1,69 @@
-"""Local demonstration only. Run with Python 3.10+; no packages needed."""
-import smtplib, ssl, getpass
+"""ExaNot website server for local and Render hosting."""
+
+import smtplib
+import ssl
+import getpass
+import base64
+import binascii
+import json
+import os
+import re
+import secrets
+import threading
+import webbrowser
+
 from email.message import EmailMessage
-import base64, binascii, json, os, re, secrets, threading, webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
+ROOT = Path(__file__).resolve().parent
 
-ROOT=Path(__file__).resolve().parent
-DATA=ROOT/'private_data'; DATA.mkdir(exist_ok=True)
-FILES=DATA/'pdfs'; FILES.mkdir(exist_ok=True)
-DB=DATA/'store.json'
-# QR preview image: replace this PNG file, or edit the path below.
-QR_FILE=ROOT/'assets'/'payment-qr.png'
-LOCK=threading.RLock(); SESSIONS=set()
-PASSWORD=os.environ.get('EXAMPREP_ADMIN_PASSWORD','demo1234')
-HOST='127.0.0.1'; PORT=8765
-OWNER_EMAIL=os.environ.get('EXANOT_OWNER_EMAIL','').strip()
-SMTP_EMAIL=os.environ.get('EXANOT_SMTP_EMAIL','').strip()
-SMTP_PASSWORD=os.environ.get('EXANOT_SMTP_PASSWORD','').replace(' ','')
-MAIL_TESTED=False
-MAIL_STATUS='Not tested in this session'
+DATA = ROOT / 'private_data'
+DATA.mkdir(exist_ok=True)
+
+FILES = DATA / 'pdfs'
+FILES.mkdir(exist_ok=True)
+
+DB = DATA / 'store.json'
+
+# QR code image location
+QR_FILE = ROOT / 'assets' / 'payment-qr.png'
+
+LOCK = threading.RLock()
+SESSIONS = set()
+
+# Detect Render hosting
+IS_RENDER = os.environ.get('RENDER') == 'true'
+
+# Administrator password
+PASSWORD = os.environ.get('EXAMPREP_ADMIN_PASSWORD')
+
+if not PASSWORD:
+    if IS_RENDER:
+        raise RuntimeError('Administrator password is not configured.')
+    PASSWORD = 'demo1234'
+
+# Server configuration for local and online hosting
+HOST = '0.0.0.0' if IS_RENDER else '127.0.0.1'
+PORT = int(os.environ.get('PORT', '8765'))
+
+# Email configuration
+OWNER_EMAIL = os.environ.get(
+    'EXANOT_OWNER_EMAIL', ''
+).strip()
+
+SMTP_EMAIL = os.environ.get(
+    'EXANOT_SMTP_EMAIL', ''
+).strip()
+
+SMTP_PASSWORD = os.environ.get(
+    'EXANOT_SMTP_PASSWORD', ''
+).replace(' ', '')
+
+MAIL_TESTED = False
+MAIL_STATUS = 'Not tested in this session'
 def mail_ready(): return bool(OWNER_EMAIL and SMTP_EMAIL and SMTP_PASSWORD)
 def send_mail(owner, sender, password, subject, content):
     msg=EmailMessage(); msg['From']=sender; msg['To']=owner
@@ -100,7 +142,10 @@ class Handler(BaseHTTPRequestHandler):
         p=urlsplit(self.path).path
         with LOCK:
             if p in ('/','/admin','/store'):
-                f=ROOT/('store.html' if p=='/store' else 'admin.html'); return self.reply(200,f.read_bytes(),'text/html; charset=utf-8')
+                f = ROOT / (
+    'admin.html' if p == '/admin'
+    else 'store.html'
+); return self.reply(200,f.read_bytes(),'text/html; charset=utf-8')
             if p=='/payment-qr.png':
                 if not self.authorized() and not checkout_ready(load()): return self.reply(404,{'error':'QR is not available.'})
                 raw=qr_bytes()
