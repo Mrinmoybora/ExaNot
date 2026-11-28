@@ -1,294 +1,40 @@
-"""ExaNot website server for local and Render hosting."""
-
-import smtplib
-import ssl
-import getpass
-import base64
-import binascii
-import json
-import os
-import re
-import secrets
-import threading
-import webbrowser
-
-from email.message import EmailMessage
-from datetime import datetime, timezone
-from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from http.cookies import SimpleCookie
-from urllib.parse import urlsplit
-ROOT = Path(__file__).resolve().parent
-
-DATA = ROOT / 'private_data'
-DATA.mkdir(exist_ok=True)
-
-FILES = DATA / 'pdfs'
-FILES.mkdir(exist_ok=True)
-
-DB = DATA / 'store.json'
-
-# QR code image location
-QR_FILE = ROOT / 'assets' / 'payment-qr.png'
-
-LOCK = threading.RLock()
-SESSIONS = set()
-
-# Detect Render hosting
-IS_RENDER = os.environ.get('RENDER') == 'true'
-
-# Administrator password
-PASSWORD = os.environ.get('EXAMPREP_ADMIN_PASSWORD')
-
-if not PASSWORD:
-    if IS_RENDER:
-        raise RuntimeError('Administrator password is not configured.')
-    PASSWORD = 'demo1234'
-
-# Server configuration for local and online hosting
-HOST = '0.0.0.0' if IS_RENDER else '127.0.0.1'
-PORT = int(os.environ.get('PORT', '8765'))
-
-# Email configuration
-OWNER_EMAIL = os.environ.get(
-    'EXANOT_OWNER_EMAIL', ''
-).strip()
-
-SMTP_EMAIL = os.environ.get(
-    'EXANOT_SMTP_EMAIL', ''
-).strip()
-
-SMTP_PASSWORD = os.environ.get(
-    'EXANOT_SMTP_PASSWORD', ''
-).replace(' ', '')
-
-MAIL_TESTED = False
-MAIL_STATUS = 'Not tested in this session'
-def mail_ready(): return bool(OWNER_EMAIL and SMTP_EMAIL and SMTP_PASSWORD)
-def send_mail(owner, sender, password, subject, content):
-    msg=EmailMessage(); msg['From']=sender; msg['To']=owner
-    msg['Subject']=subject; msg.set_content(content)
-    with smtplib.SMTP_SSL('smtp.gmail.com',465,context=ssl.create_default_context(),timeout=12) as smtp:
-        smtp.login(sender,password); smtp.send_message(msg)
-
-def mail_error(e):
-    if isinstance(e,smtplib.SMTPAuthenticationError): return 'Gmail rejected the login. Check sender address and Google App Password (not your normal password).'
-    if isinstance(e,smtplib.SMTPRecipientsRefused): return 'Recipient address was refused. Check owner email.'
-    if isinstance(e,(TimeoutError,OSError)): return 'Cannot connect to Gmail SMTP. Check Internet connection, firewall and port 465.'
-    return 'Email service error: '+type(e).__name__
-
-def notify_owner(order):
-    if not mail_ready(): return 'Not configured'
-    try:
-        msg=EmailMessage(); msg['From']=SMTP_EMAIL; msg['To']=OWNER_EMAIL
-        msg['Subject']='ExaNot '+order['id']+' - '+('TEST ORDER' if order.get('test') else 'Payment verification required')
-        items='\n'.join(f"- {i['title']} | {i.get('exam','')} | {i.get('state','')} | {i.get('year','')} | Rs. {i['price']}" for i in order['items'])
-        msg.set_content(f"Order: {order['id']}\nCustomer: {order['name']}\nEmail: {order['email']}\nPhone: {order['phone']}\nClaimed amount: Rs. {order['amount']}\nUPI reference: {order.get('utr') or 'Not requested - match bank credit manually'}\n\n{items}\n\n{'TEST ONLY. No money claimed.' if order.get('test') else 'Payment is not verified. Check the actual bank credit before sending the PDFs.'}")
-        with smtplib.SMTP_SSL('smtp.gmail.com',465,context=ssl.create_default_context(),timeout=12) as smtp:
-            smtp.login(SMTP_EMAIL,SMTP_PASSWORD); smtp.send_message(msg)
-        return 'Sent to owner'
-    except Exception as e:
-        print('Owner email failed:',mail_error(e),flush=True); return 'Failed - retry: '+mail_error(e)
-
-if not DB.exists():
-    DB.write_text((ROOT/'seed.json').read_text(encoding='utf-8'),encoding='utf-8')
-def load(): return json.loads(DB.read_text(encoding='utf-8'))
-def save(d):
-    tmp=DB.with_suffix('.tmp'); tmp.write_text(json.dumps(d,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(DB)
-# Upgrade the original default name without resetting existing store data.
-with LOCK:
-    current=load()
-    if current['settings']['brand']=='ExamPrep Notes':
-        current['settings']['brand']='ExaNot'
-        save(current)
-
-def qr_bytes():
-    # Only serve a bounded PNG preview from the explicitly configured path.
-    try:
-        if not QR_FILE.is_file() or QR_FILE.stat().st_size>5*1024*1024:
-            return None
-        raw=QR_FILE.read_bytes()
-        return raw if raw.startswith(b'\x89PNG\r\n\x1a\n') else None
-    except OSError:
-        return None
-
-def clean(v,limit=200):
-    if not isinstance(v,str): raise ValueError('Invalid text value.')
-    v=v.strip()
-    if len(v)>limit: raise ValueError('Text is too long.')
-    return v
-def integer(v,lo,hi):
-    if type(v) is not int or not lo<=v<=hi: raise ValueError('Invalid numeric value.')
-    return v
-def checkout_ready(d): return bool(d['settings']['upi'] and qr_bytes() is not None)
-
-def public(d):
-    return {'notes':[{k:v for k,v in n.items() if k not in ('filename','status')} for n in d['notes'] if n['status']=='published'], 'settings':{**{k:d['settings'][k] for k in ('brand','upi','debit')}, 'qrAvailable':checkout_ready(d), 'ready':checkout_ready(d), 'debit':False}}
-def find_note(d,id):
-    n=next((n for n in d['notes'] if n['id']==id),None)
-    if n is None: raise ValueError('Note not found.')
-    return n
-class Handler(BaseHTTPRequestHandler):
-    def reply(self,status,data,ctype='application/json; charset=utf-8',extra=None):
-        if isinstance(data,dict) or isinstance(data,list): data=json.dumps(data,ensure_ascii=False).encode()
-        elif isinstance(data,str): data=data.encode()
-        self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY')
-        for k,v in (extra or {}).items(): self.send_header(k,v)
-        self.end_headers(); self.wfile.write(data)
-    def token(self):
-        c=SimpleCookie(); c.load(self.headers.get('Cookie','')); return c['ep_session'].value if 'ep_session' in c else ''
-    def authorized(self): return self.token() in SESSIONS
-    def do_GET(self):
-        p=urlsplit(self.path).path
-        with LOCK:
-            if p in ('/','/admin','/store'):
-                f = ROOT / (
-    'admin.html' if p == '/admin'
-    else 'store.html'
-); return self.reply(200,f.read_bytes(),'text/html; charset=utf-8')
-            if p=='/payment-qr.png':
-                if not self.authorized() and not checkout_ready(load()): return self.reply(404,{'error':'QR is not available.'})
-                raw=qr_bytes()
-                if raw is None: return self.reply(404,{'error':'Upload a valid merchant PNG at assets/payment-qr.png.'})
-                return self.reply(200,raw,'image/png')
-            if p=='/api/catalog': return self.reply(200,public(load()))
-            if p=='/api/admin': return self.reply(200,{**load(),'configuration':{'mailReady':MAIL_TESTED,'mailStatus':MAIL_STATUS,'owner':OWNER_EMAIL or load()['settings'].get('ownerEmail',''),'sender':SMTP_EMAIL or load()['settings'].get('senderEmail',''),'qrReady':qr_bytes() is not None,'live':checkout_ready(load())}}) if self.authorized() else self.reply(401,{'error':'Please sign in.'})
-            if p.startswith('/api/pdf/'):
-                if not self.authorized(): return self.reply(401,{'error':'Please sign in.'})
-                try: n=find_note(load(),int(p.rsplit('/',1)[1])); f=FILES/f"{n['id']}.pdf"
-                except ValueError: return self.reply(404,{'error':'File not found.'})
-                if not f.exists(): return self.reply(404,{'error':'No PDF uploaded.'})
-                return self.reply(200,f.read_bytes(),'application/pdf',{'Content-Disposition':f'attachment; filename="note-{n["id"]}.pdf"'})
-            self.reply(404,{'error':'Not found.'})
-    def do_POST(self):
-        global OWNER_EMAIL, SMTP_EMAIL, SMTP_PASSWORD, MAIL_TESTED, MAIL_STATUS
-        p=urlsplit(self.path).path
-        try:
-            if self.headers.get('Host') not in (f'{HOST}:{PORT}',f'localhost:{PORT}') or self.headers.get('Origin') not in (f'http://{HOST}:{PORT}',f'http://localhost:{PORT}',None): return self.reply(403,{'error':'Local requests only.'})
-            if self.headers.get('Content-Type','').split(';')[0]!='application/json': return self.reply(415,{'error':'JSON required.'})
-            length=int(self.headers.get('Content-Length',0))
-            if not 0<length<=29_000_000: return self.reply(413,{'error':'Request too large.'})
-            b=json.loads(self.rfile.read(length));
-            if not isinstance(b,dict): raise ValueError('Invalid request.')
-            with LOCK:
-                if p=='/api/login':
-                    if not secrets.compare_digest(str(b.get('password','')).encode(),PASSWORD.encode()): return self.reply(401,{'error':'Incorrect demo password.'})
-                    t=secrets.token_urlsafe(32); SESSIONS.add(t); return self.reply(200,{'ok':True},extra={'Set-Cookie':f'ep_session={t}; HttpOnly; SameSite=Strict; Path=/'})
-                if p=='/api/logout':
-                    SESSIONS.discard(self.token()); return self.reply(200,{'ok':True},extra={'Set-Cookie':'ep_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/'})
-                d=load()
-                if p=='/api/order/prepare':
-                    ids=b.get('ids'); name=clean(b.get('name',''),100); email=clean(b.get('email',''),254); phone=clean(b.get('phone',''),30)
-                    if not name or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email): raise ValueError('Enter your name and a valid email address.')
-                    if not re.fullmatch(r'\+?[0-9 ()-]{7,20}',phone) or not 7<=len(re.sub(r'\D','',phone))<=15: raise ValueError('Enter a valid phone number.')
-                    if not isinstance(ids,list) or not ids or any(type(i) is not int for i in ids): raise ValueError('Choose notes first.')
-                    if not checkout_ready(d): raise ValueError('UPI is disabled or the merchant QR has not been uploaded. Contact the owner before paying.')
-                    ns=[find_note(d,i) for i in dict.fromkeys(ids)]
-                    if any(n['status']!='published' for n in ns): raise ValueError('A note is no longer available.')
-                    amount=sum(n['price'] for n in ns)
-                    token=secrets.token_urlsafe(32)
-                    draft={'id':'EXN-'+secrets.token_hex(5).upper(),'date':datetime.now(timezone.utc).isoformat(),'name':name,'email':email,'phone':phone,'items':[{k:n[k] for k in ('id','title','price','exam','state','year')} for n in ns],'amount':amount,'method':'UPI QR','utr':'','test':False,'manual':True,'status':'Pending verification','delivery':'Not sent','notification':'Pending','checkout_token':token}
-                    d.setdefault('checkout_drafts',{})[token]=draft
-                    save(d)
-                    return self.reply(200,{'token':token,'id':draft['id'],'amount':amount,'email':email})
-                if p=='/api/order':
-                    token=clean(b.get('token',''),100)
-                    if not token or b.get('confirmed') is not True: raise ValueError('Confirm that you have paid before submitting.')
-                    existing=next((o for o in d['orders'] if o.get('checkout_token')==token),None)
-                    if existing: return self.reply(200,{'id':existing['id'],'amount':existing['amount'],'notification':existing['notification']=='Sent to owner'})
-                    order=d.setdefault('checkout_drafts',{}).pop(token,None)
-                    if order is None: raise ValueError('Checkout not found. If you already paid, contact the owner; do not pay again.')
-                    order['date']=datetime.now(timezone.utc).isoformat()
-                    d['orders'].insert(0,order); save(d)
-                    order['notification']=notify_owner(order); save(d)
-                    return self.reply(200,{'id':order['id'],'amount':order['amount'],'notification':order['notification']=='Sent to owner'})
-                if not self.authorized(): return self.reply(401,{'error':'Please sign in.'})
-                if p=='/api/note/save':
-                    nid=b.get('id'); old=find_note(d,nid) if nid is not None else None
-                    n={'id':old['id'] if old else d['next_id']}
-                    for k in ('title','subject','exam','state','desc'): n[k]=clean(b.get(k,''),1500 if k=='desc' else 200)
-                    if not all(n[k] for k in ('title','subject','exam','state')): raise ValueError('Complete the required fields.')
-                    for k,lo,hi in [('year',1900,2100),('pages',1,100000),('price',0,1000000),('old',0,1000000)]: n[k]=integer(b.get(k),lo,hi)
-                    if n['old']<n['price']: raise ValueError('Original price must be at least the selling price.')
-                    for k,cat in [('exam','exams'),('state','states'),('year','years')]:
-                        if n[k] not in d['categories'][cat]: raise ValueError('Select an existing category.')
-                    n['topics']=[clean(t,200) for t in b.get('topics',[]) if isinstance(t,str) and t.strip()][:30]
-                    n['color']=old['color'] if old else '#d9eee5'; n['ink']=old['ink'] if old else '#1d6250'
-                    n['status']=b.get('status');
-                    if n['status'] not in ('draft','published'): raise ValueError('Invalid status.')
-                    n['filename']=old.get('filename','') if old else ''
-                    if b.get('pdf'):
-                        raw=base64.b64decode(b['pdf'],validate=True)
-                        if len(raw)>20*1024*1024 or not raw.startswith(b'%PDF-'): raise ValueError('Select a valid PDF up to 20 MB.')
-                        n['filename']=clean(b.get('filename','notes.pdf'),250); (FILES/f"{n['id']}.pdf").write_bytes(raw)
-                    elif b.get('removePdf'):
-                        (FILES/f"{n['id']}.pdf").unlink(missing_ok=True); n['filename']=''
-                    if old: d['notes'][d['notes'].index(old)]=n
-                    else: d['notes'].append(n); d['next_id']+=1
-                elif p=='/api/note/delete':
-                    n=find_note(d,b.get('id')); d['notes'].remove(n); (FILES/f"{n['id']}.pdf").unlink(missing_ok=True)
-                elif p=='/api/category':
-                    cat=b.get('category'); field={'exams':'exam','states':'state','years':'year'}.get(cat)
-                    if not field: raise ValueError('Invalid category.')
-                    parse=lambda v: integer(v,1900,2100) if cat=='years' else clean(v,100)
-                    val=parse(b.get('value')); action=b.get('action'); values=d['categories'][cat]
-                    if not val: raise ValueError('Enter a category name.')
-                    if action=='add':
-                        if val in values: raise ValueError('Category already exists.')
-                        values.append(val)
-                    elif action=='delete':
-                        if val not in values: raise ValueError('Category not found.')
-                        if any(n[field]==val for n in d['notes']): raise ValueError('Move or delete notes using this category first.')
-                        values.remove(val)
-                    elif action=='rename':
-                        new=parse(b.get('newValue'))
-                        if not new or val not in values or new in values: raise ValueError('Enter a new unique category value.')
-                        values[values.index(val)]=new
-                        for n in d['notes']:
-                            if n[field]==val: n[field]=new
-                    else: raise ValueError('Unknown action.')
-                elif p=='/api/email/test':
-                    owner=clean(b.get('owner',''),254); sender=clean(b.get('sender',''),254)
-                    password=clean(b.get('password',''),200).replace(' ','')
-                    if not all(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',v) for v in (owner,sender)) or not password: raise ValueError('Enter valid email addresses and a Gmail App Password.')
-                    try:
-                        send_mail(owner,sender,password,'ExaNot - email connection test','Your ExaNot owner notification connection works. This is a test message, not a customer order.')
-                    except Exception as e:
-                        return self.reply(400,{'error':mail_error(e)})
-                    OWNER_EMAIL,SMTP_EMAIL,SMTP_PASSWORD=owner,sender,password
-                    MAIL_TESTED=True; MAIL_STATUS='Test email accepted by Gmail'
-                    d['settings']['ownerEmail']=owner; d['settings']['senderEmail']=sender
-                elif p=='/api/qr':
-                    raw=base64.b64decode(b.get('png',''),validate=True)
-                    if len(raw)>5*1024*1024 or not raw.startswith(b'\x89PNG\r\n\x1a\n'): raise ValueError('Choose a valid PNG up to 5 MB.')
-                    QR_FILE.parent.mkdir(exist_ok=True); QR_FILE.write_bytes(raw)
-                elif p=='/api/order/update':
-                    order=next((o for o in d['orders'] if o['id']==b.get('id')),None)
-                    if order is None or 'utr' not in order: raise ValueError('Order not found or legacy simulation.')
-                    status=b.get('status'); old=order['status']
-                    allowed={'Pending verification':('Payment verified','Rejected'),'Payment verified':('Delivered','Rejected'),'Rejected':('Pending verification',),'Delivered':()}
-                    if status not in allowed.get(old,()): raise ValueError('Invalid status transition.')
-                    order['status']=status; order['delivery']='Sent manually' if status=='Delivered' else 'Not sent'
-                elif p=='/api/order/retry':
-                    order=next((o for o in d['orders'] if o['id']==b.get('id')),None)
-                    if order is None or 'utr' not in order: raise ValueError('Order not found.')
-                    order['notification']=notify_owner(order)
-                elif p=='/api/settings':
-                    for k in ('brand','support','upiId'): d['settings'][k]=clean(b.get(k,''),200)
-                    if not d['settings']['brand']: raise ValueError('Store name required.')
-                    for k in ('upi','debit'):
-                        if type(b.get(k)) is not bool: raise ValueError('Invalid payment setting.')
-                        d['settings'][k]=b[k] if k=='upi' else False
-                else: return self.reply(404,{'error':'Not found.'})
-                save(d); return self.reply(200,{'ok':True})
-        except (ValueError,TypeError,KeyError,binascii.Error) as e: self.reply(400,{'error':str(e) or 'Invalid request.'})
-        except Exception as e:
-            print('Request error:',e); self.reply(500,{'error':'Local server error. Check the terminal.'})
-if __name__=='__main__':
-    server=ThreadingHTTPServer((HOST,PORT),Handler)
-    url=f'http://{HOST}:{PORT}/admin'; print('Admin:',url,'\nStore:',f'http://{HOST}:{PORT}/store','\nLocal server only. Close this window to stop.\n',flush=True)
-    print('Open Admin > Settings, upload your QR and test your email connection to enable checkout.',flush=True)
-    if os.environ.get('EXAMPREP_NO_BROWSER')!='1': threading.Timer(.5,lambda:webbrowser.open(url)).start()
-    try: server.serve_forever()
-    except KeyboardInterrupt: pass
-    finally: server.server_close()
+<!doctype html>
+<html lang="en"><head><meta name="google-site-verification" content="wL1Q6ZElZFy7T2X8ZCae94ebGdZrlyVON2AaYidUzq0" /><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ExaNot | Study smarter</title><style>
+:root{--ink:#14283a;--muted:#637586;--teal:#087b70;--dark:#103f40;--line:#dce6e8;--bg:#f4f8f7;--gold:#f4ce80}*{box-sizing:border-box}body{margin:0;background:var(--bg);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ink)}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #e2ac4a;outline-offset:2px}button:disabled{opacity:.5;cursor:not-allowed}a{color:inherit}header{background:white;border-bottom:1px solid var(--line)}.nav{max-width:1220px;margin:auto;padding:15px 24px;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;gap:10px;align-items:center;font-size:21px;font-weight:800;letter-spacing:-.7px}.logo{width:39px;height:39px;display:grid;place-items:center;border-radius:11px;background:var(--teal);color:#fff}.navlinks{display:flex;gap:24px;font-size:14px;color:var(--muted);align-items:center}.navlinks a{text-decoration:none}.navlinks a:hover{text-decoration:underline}.btn{border:0;border-radius:9px;padding:11px 17px;background:var(--teal);color:white;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:7px}.btn:hover{background:#075e57}.btn.secondary{background:white;color:var(--teal);border:1px solid #c7dcd9}.btn.secondary:hover{background:#eaf5f2}.btn.full{width:100%}.demo{background:#fff4d9;color:#755310;text-align:center;padding:7px 14px;font-size:12px;font-weight:600}.wrap{max-width:1220px;margin:auto;padding:24px}.hero{background:var(--dark);border-radius:22px;padding:43px 44px;display:grid;grid-template-columns:1.5fr 1fr;gap:20px;color:white;position:relative;overflow:hidden}.eyebrow{font-weight:750;letter-spacing:1.7px;font-size:11px;text-transform:uppercase;color:#9edbcf}.hero h1{font-size:clamp(32px,4.5vw,57px);line-height:1.07;letter-spacing:-2px;margin:12px 0 16px;max-width:700px}.hero h1 span{color:#f5d28a}.hero p{max-width:540px;color:#d5e9e4;margin:0 0 23px}.hero .btn{background:var(--gold);color:#263b3a}.hero-art{display:grid;place-items:center;min-height:180px}.book-stack{position:relative;width:230px;height:180px;transform:rotate(-7deg)}.artbook{position:absolute;border-radius:8px;box-shadow:0 14px 24px #001c2355;border-left:9px solid #0002;padding:17px;width:155px;height:185px;font-weight:800;line-height:1.2}.artbook small{display:block;margin-top:8px;font-size:10px;letter-spacing:1px;font-weight:600}.artbook.one{background:#e4f2e7;color:#1b554b;left:0;top:10px;transform:rotate(-13deg)}.artbook.two{background:#f5d28a;color:#513a12;left:64px;top:-13px;transform:rotate(11deg)}.artbook i{display:block;width:66px;height:4px;background:currentColor;opacity:.4;margin:9px 0;border-radius:4px}.benefits{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0 30px}.benefit{display:flex;gap:11px;align-items:center;justify-content:center;background:white;border:1px solid var(--line);border-radius:11px;padding:13px 9px}.benefit b{font-size:13px}.benefit small{display:block;color:var(--muted);font-size:12px}.symbol{font-size:22px;color:var(--teal)}h2{font-size:25px;letter-spacing:-.6px;margin:0 0 5px}p.sub{color:var(--muted);margin:0 0 17px}.filterbox{background:white;border:1px solid var(--line);border-radius:14px;padding:19px;display:grid;grid-template-columns:1fr 1fr 1fr 1.15fr auto;gap:12px;align-items:end}.field label{display:block;font-size:12px;font-weight:750;margin-bottom:6px}.field select,.field input{width:100%;padding:11px 10px;background:#fff;border:1px solid #cfdcde;border-radius:8px;color:var(--ink);min-height:44px}.filterbox .btn{height:44px}.resultsbar{display:flex;justify-content:space-between;align-items:center;margin:24px 0 13px;gap:10px}.resultsbar strong{font-size:17px}.resultsbar span{color:var(--muted);font-size:13px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}.product{background:white;border:1px solid var(--line);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}.cover{height:155px;padding:20px;display:flex;align-items:center;justify-content:space-between;gap:8px;overflow:hidden}.cover .tag{font-size:10px;font-weight:800;letter-spacing:1px;text-transform:uppercase}.cover .big{font-size:26px;line-height:1.1;font-weight:850;letter-spacing:-.7px;max-width:160px;margin-top:7px}.cover .year{font-size:13px;margin-top:8px;opacity:.85}.mini-book{width:87px;height:116px;flex-shrink:0;background:#ffffffa8;border-radius:4px 7px 7px 4px;border-left:7px solid #0002;transform:rotate(9deg);box-shadow:4px 7px 12px #0002;padding:11px 8px;font-size:11px;font-weight:800}.mini-book i{display:block;height:3px;background:currentColor;opacity:.35;margin-top:7px;border-radius:5px}.productbody{padding:17px;display:flex;flex-direction:column;flex:1}.meta{color:var(--teal);font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.5px}.product h3{font-size:18px;line-height:1.3;margin:6px 0}.desc{font-size:13px;color:var(--muted);margin:0 0 10px;min-height:40px}.details{font-size:12px;color:var(--muted);margin:0 0 13px}.price{font-size:23px;font-weight:800;letter-spacing:-.6px;margin-top:auto}.old{font-size:13px;font-weight:500;color:var(--muted);text-decoration:line-through;margin-left:6px}.actions{display:flex;gap:7px;margin-top:12px}.actions .btn{flex:1;font-size:13px;padding:10px 8px}.empty{grid-column:1/-1;background:white;padding:30px;border:1px dashed #b6c9c8;text-align:center;border-radius:12px;color:var(--muted)}.how{margin:35px 0 15px;padding:24px;background:#e6f1ee;border-radius:15px}.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:15px}.step{display:flex;gap:12px}.num{background:#fff;color:var(--teal);border-radius:50%;width:33px;height:33px;display:grid;place-items:center;flex-shrink:0;font-weight:800}.step p{font-size:13px;color:var(--muted);margin:3px 0}footer{padding:25px 24px;border-top:1px solid var(--line);color:var(--muted);text-align:center;font-size:13px}dialog{border:1px solid var(--line);border-radius:17px;padding:0;width:min(520px,calc(100% - 24px));max-height:90vh;color:var(--ink);box-shadow:0 20px 80px #0003}dialog::backdrop{background:#102d3cb0}.modalhead{display:flex;justify-content:space-between;align-items:center;padding:18px 23px;border-bottom:1px solid var(--line);position:sticky;top:0;background:white;z-index:1}.modalhead h2{font-size:20px;margin:0}.close{background:#f0f4f4;border:0;width:32px;height:32px;border-radius:50%;font-size:21px;color:var(--ink)}.modalbody{padding:22px}.cartline{display:flex;align-items:center;gap:12px;justify-content:space-between;padding:13px 0;border-bottom:1px solid var(--line)}.cartline small{display:block;color:var(--muted)}.remove{border:0;background:none;color:#a42e2e;font-size:12px;padding:5px}.total{display:flex;justify-content:space-between;font-weight:800;font-size:18px;padding:16px 0}.modalbody .field{margin-bottom:13px}.payment{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:9px 0 13px}.pay{border:1px solid var(--line);padding:12px;border-radius:9px;display:flex;gap:8px;align-items:center;font-weight:650;font-size:13px}.pay:has(input:checked){border-color:var(--teal);background:#edf8f5}.pay input{accent-color:var(--teal)}.notice{padding:12px;background:#fff5df;border-radius:9px;font-size:12px;color:#79591e;margin:12px 0}.qr{width:122px;height:122px;display:grid;place-items:center;text-align:center;margin:10px auto;border:2px dashed #9fb5b5;border-radius:9px;background:repeating-linear-gradient(45deg,#f1f5f4,#f1f5f4 7px,#fff 7px,#fff 14px);font-weight:800;font-size:12px}.sample{background:#f5f8f7;border:1px solid var(--line);padding:16px;border-radius:9px;margin:15px 0}.sample h4{margin:0 0 8px}.sample ul{padding-left:20px;margin:0;color:var(--muted)}.success{text-align:center}.check{margin:0 auto 12px;background:#e2f5e9;color:#16844e;border-radius:50%;width:65px;height:65px;display:grid;place-items:center;font-size:35px}.success p{color:var(--muted);overflow-wrap:anywhere}.summary{background:#f4f8f7;padding:12px;border-radius:9px;text-align:left;margin:14px 0}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);padding:12px 20px;background:var(--dark);color:#fff;z-index:5;border-radius:10px;box-shadow:0 5px 25px #0002;display:none;max-width:90%;text-align:center}.toast.show{display:block} @media(max-width:850px){.filterbox{grid-template-columns:1fr 1fr}.grid{grid-template-columns:repeat(2,1fr)}.hero{padding:30px}.navlinks{display:none}}@media(max-width:540px){.wrap{padding:13px}.nav{padding:12px}.brand{font-size:18px}.hero{grid-template-columns:1fr;padding:25px 21px}.hero-art{display:none}.benefits{gap:5px;margin:12px 0 22px}.benefit{flex-direction:column;gap:3px;text-align:center}.benefit small{display:none}.benefit b{font-size:11px}.grid{grid-template-columns:1fr}.filterbox{padding:12px;gap:9px}.filterbox .btn{grid-column:1/-1}.steps{grid-template-columns:1fr;gap:13px}.resultsbar{margin-top:18px}.cover{height:135px}.nav .btn{padding:9px 12px}.hero h1{letter-spacing:-1px}.how{padding:17px}}
+</style></head><body><header><div class="nav"><div class="brand"><span class="logo" aria-hidden="true">▤</span><span id="storeBrand">ExaNot</span></div><nav class="navlinks"><a href="#catalog">Browse notes</a><a href="#how">How it works</a><a href="/admin">Admin</a></nav><button class="btn secondary" onclick="openCart()">🛒 Cart (<span id="count">0</span>)</button></div></header><main class="wrap"><section class="hero"><div><div class="eyebrow">Your preparation starts here</div><h1>Study smarter.<br><span>Achieve more.</span></h1><p>Exam-focused PDF notes, practice questions and revision guides for competitive exams across India. Choose your exam and get ready for your next opportunity.</p><a href="#catalog" class="btn" style="text-decoration:none">Explore study notes →</a></div><div class="hero-art" aria-hidden="true"><div class="book-stack"><div class="artbook one">GENERAL<br> STUDIES<small>EXAM NOTES</small><i></i><i></i><i></i></div><div class="artbook two">SMART<br>REVISION<small>2026 EDITION</small><i></i><i></i><i></i></div></div></div></section><div class="benefits"><div class="benefit"><span class="symbol">▤</span><div><b>Exam-wise PDFs</b><small>Organized study material</small></div></div><div class="benefit"><span class="symbol">♧</span><div><b id="paymentSummary">UPI / QR Scan</b><small>Credit cards not offered</small></div></div><div class="benefit"><span class="symbol">✉</span><div><b>Email delivery</b><small>After verified payment*</small></div></div></div><section id="catalog"><h2>Find your study notes</h2><p class="sub">Filter by exam name, state and year to discover relevant material.</p><div class="filterbox"><div class="field"><label for="exam">1. Exam type / name</label><select id="exam"></select></div><div class="field"><label for="state">2. State / region</label><select id="state"></select></div><div class="field"><label for="year">3. Year</label><select id="year"></select></div><div class="field"><label for="search">Search notes</label><input id="search" placeholder="e.g. Mathematics"></div><button class="btn secondary" onclick="resetFilters()">Reset</button></div><div class="resultsbar"><strong>Available study materials</strong><span id="resultCount" aria-live="polite"></span></div><div class="grid" id="products"></div></section><section class="how" id="how"><h2>How it works</h2><div class="steps"><div class="step"><span class="num">1</span><div><b>Choose your notes</b><p>Select an exam, state and year, then add PDFs to your cart.</p></div></div><div class="step"><span class="num">2</span><div><b>Enter details & pay</b><p>Provide your email, scan the UPI QR, and submit your transaction reference.</p></div></div><div class="step"><span class="num">3</span><div><b>Receive your PDFs</b><p>The owner checks the bank payment and emails the purchased notes.</p></div></div></div></section></main><footer>© 2026 <span id="footerBrand">ExaNot</span> · Independent study material, not affiliated with exam authorities.<br>*Notes are delivered manually after bank verification. Local setup only until securely hosted.</footer><dialog id="modal" aria-labelledby="modalTitle"><div class="modalhead"><h2 id="modalTitle"></h2><button class="close" onclick="modal.close()" aria-label="Close">×</button></div><div id="modalBody" class="modalbody"></div></dialog><div class="toast" id="toast" role="status"></div><script>
+let notes=[], settings={brand:"ExaNot",upi:true,debit:true};
+const $=id=>document.getElementById(id), modal=$('modal');let cart=new Set();const money=x=>'₹'+x.toLocaleString('en-IN');const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const uniq=a=>[...new Set(a)];function options(el,values,all){const old=el.value;el.replaceChildren(new Option(all,''),...values.map(v=>new Option(v,v)));if(values.map(String).includes(old))el.value=old;}
+function filters(){let subset=notes.filter(n=>!$('exam').value||n.exam===$('exam').value);options($('state'),uniq(subset.map(n=>n.state)).sort(),'All states / regions');subset=subset.filter(n=>!$('state').value||n.state===$('state').value);options($('year'),uniq(subset.map(n=>n.year)).sort((a,b)=>b-a),'All years');render();}function resetFilters(){$('exam').value='';$('state').value='';$('year').value='';$('search').value='';filters();}function render(){const q=$('search').value.trim().toLowerCase();const list=notes.filter(n=>(!$('exam').value||n.exam===$('exam').value)&&(!$('state').value||n.state===$('state').value)&&(!$('year').value||String(n.year)===$('year').value)&&(!q||[n.title,n.desc,n.exam,n.state,n.subject].join(' ').toLowerCase().includes(q)));$('resultCount').textContent=list.length+' note'+(list.length===1?'':'s')+' found';$('products').innerHTML=list.map(n=>`<article class="product"><div class="cover" style="background:${n.color};color:${n.ink}"><div><div class="tag">Study notes · PDF</div><div class="big">${escapeHTML(n.subject)}</div><div class="year">${escapeHTML(n.exam)} / ${n.year}</div></div><div class="mini-book">${escapeHTML(n.exam)}<br>NOTES<i></i><i></i><i></i><i></i></div></div><div class="productbody"><div class="meta">${escapeHTML(n.exam)} · ${escapeHTML(n.state)} · ${n.year}</div><h3>${escapeHTML(n.title)}</h3><p class="desc">${escapeHTML(n.desc)}</p><p class="details">PDF · ${n.pages} pages · English</p><div class="price">${money(n.price)}<span class="old">${money(n.old)}</span></div><div class="actions"><button class="btn secondary" onclick="preview(${n.id})">View notes</button><button class="btn" onclick="add(${n.id})" ${cart.has(n.id)?'disabled':''}>${cart.has(n.id)?'✓ Added':'Add to cart'}</button></div><button class="btn full" style="margin-top:8px" onclick="buyNow(${n.id})">Buy now</button></div></article>`).join('')||'<div class="empty">No matching notes. Try changing your filters.</div>'; $('count').textContent=cart.size;}
+let toastTimer;function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),2200)}function add(id){if(!cart.has(id)){cart.add(id);render();toast('Added to your cart');}}function remove(id){cart.delete(id);render();openCart()}function show(title,html){$('modalTitle').textContent=title;$('modalBody').innerHTML=html;if(!modal.open)modal.showModal();}function preview(id){const n=notes.find(x=>x.id===id);show('Study material details',`<div class="meta">${escapeHTML(n.exam)} · ${escapeHTML(n.state)} · ${n.year}</div><h2>${escapeHTML(n.title)}</h2><p>${escapeHTML(n.desc)}</p><p class="details">PDF · ${n.pages} pages · English</p><div class="sample"><h4>Sample contents</h4><ul>${n.topics.map(t=>`<li>${escapeHTML(t)}</li>`).join('')}</ul></div><div class="notice">Purchased files are delivered manually after payment verification.</div><div class="total"><span>Price</span><span>${money(n.price)}</span></div><button class="btn full" onclick="add(${id});openCart()">${cart.has(id)?'View cart':'Add to cart'}</button><button class="btn secondary full" style="margin-top:8px" onclick="buyNow(${id})">Buy now</button>`)}const selected=()=>notes.filter(n=>cart.has(n.id));const total=()=>selected().reduce((s,n)=>s+n.price,0);function openCart(){show('Your cart',cart.size?`${selected().map(n=>`<div class="cartline"><div><b>${escapeHTML(n.title)}</b><small>Digital PDF · ${n.year}</small><button class="remove" onclick="remove(${n.id})">Remove</button></div><b>${money(n.price)}</b></div>`).join('')}<div class="total"><span>Total</span><span>${money(total())}</span></div><button class="btn full" onclick="checkout()">Proceed to checkout →</button>`:'<p>Your cart is empty. Explore the catalogue to add notes.</p><button class="btn full" onclick="modal.close()">Browse notes</button>')}
+function buyNow(id){checkout([id]);}
+function checkout(ids=[...cart]){
+    if(!ids.length)return openCart();
+    show('Customer information',`<form id="detailsForm"><p class="details">Step 1 of 2 · Enter your delivery details</p><div class="field"><label for="buyer">Full name *</label><input id="buyer" required maxlength="100" autocomplete="name"></div><div class="field"><label for="email">Email address *</label><input id="email" type="email" required maxlength="254" autocomplete="email"></div><div class="field"><label for="phone">Phone number *</label><input id="phone" type="tel" required maxlength="20" autocomplete="tel"></div><div class="total"><span>Total payable</span><span>${money(notes.filter(n=>ids.includes(n.id)).reduce((a,n)=>a+n.price,0))}</span></div><p id="detailsError" role="alert" style="color:#a42e2e"></p><button class="btn full" type="submit">Submit details</button></form>`);
+    const form=$('detailsForm');
+    form.addEventListener('submit',async e=>{
+        e.preventDefault();const button=form.querySelector('button');button.disabled=true;$('detailsError').textContent='';
+        try{
+            const r=await fetch('/api/order/prepare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids,name:$('buyer').value,email:$('email').value,phone:$('phone').value})});
+            const result=await r.json();if(!r.ok)throw Error(result.error||'Could not continue');
+            paymentScreen(result,ids);
+        }catch(e){$('detailsError').textContent=e.message;button.disabled=false;}
+    });
+}
+function paymentScreen(order,ids){
+    show('Scan and pay',`<form id="paymentForm"><p class="details">Step 2 of 2 · UPI payment</p><div class="total"><span>Total payable</span><span>${money(order.amount)}</span></div><div style="text-align:center"><img id="merchantQR" src="/payment-qr.png" alt="Merchant UPI payment QR" style="width:240px;max-width:100%;height:auto"><p id="qrError" hidden>QR unavailable. Contact the store owner before paying.</p><p>Scan the QR code using your UPI app. Verify the recipient and pay the exact amount.</p><p class="details">Order reference: ${escapeHTML(order.id)}</p></div><p class="details">Click Submit only after completing the payment.</p><p id="paymentError" role="alert" style="color:#a42e2e"></p><button class="btn full" type="submit" disabled>Submit</button></form>`);
+    const form=$('paymentForm'),button=form.querySelector('button'),img=$('merchantQR');
+    function qrOK(){button.disabled=false;}
+    function qrFail(){img.hidden=true;$('qrError').hidden=false;button.disabled=true;}
+    img.addEventListener('load',qrOK);img.addEventListener('error',qrFail);if(img.complete){img.naturalWidth?qrOK():qrFail();}
+    form.addEventListener('submit',async e=>{
+        e.preventDefault();button.disabled=true;button.textContent='Submitting…';$('paymentError').textContent='';
+        try{
+            const r=await fetch('/api/order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:order.token,confirmed:true})});
+            const result=await r.json();if(!r.ok)throw Error(result.error||'Order failed');
+            for(const id of ids)cart.delete(id);render();
+            show('Order submitted',`<div class="success"><div class="check">✓</div><h2>Thank you for shopping with ExaNot!</h2><p>After your payment is verified, the purchased file will be sent to your email ID:</p><p><b>${escapeHTML(order.email)}</b></p><p class="details">Order ID: ${escapeHTML(result.id)} · ${money(result.amount)}</p><button class="btn full" onclick="modal.close()">Continue shopping</button></div>`);
+        }catch(e){$('paymentError').textContent=e.message+' If you have paid, do not pay again. Retry Submit or contact the owner with order '+order.id+'.';button.disabled=false;button.textContent='Submit';}
+    });
+}
+$('exam').addEventListener('change',filters);$('state').addEventListener('change',filters);$('year').addEventListener('change',render);$('search').addEventListener('input',render);async function loadCatalog(){try{const r=await fetch('/api/catalog');if(!r.ok)throw Error('Catalogue unavailable');const d=await r.json();notes=d.notes;settings=d.settings;document.title=settings.brand+' | Study notes';$('storeBrand').textContent=settings.brand;$('footerBrand').textContent=settings.brand;$('paymentSummary').textContent=[settings.upi?'UPI':'',settings.debit?'Debit Card':''].filter(Boolean).join(' & ')||'Payments disabled';for(const id of [...cart])if(!notes.some(n=>n.id===id))cart.delete(id);options($('exam'),uniq(notes.map(n=>n.exam)).sort(),'All exams');filters();}catch(e){$('products').textContent='Start the local server to view the store.';}}loadCatalog();
+</script></body></html>
